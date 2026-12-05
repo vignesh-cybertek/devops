@@ -16,7 +16,7 @@ spec:
     spec:
       containers:
         - name: frontend
-          image: us-central1-docker.pkg.dev/project-2ebacf4c-df2d-4e62-b11/sample-poc/frontend:latest
+          image: us-central1-docker.pkg.dev/project-2ebacf4c-df2d-4e62-b11/sample-poc/frontend:77f7f16
           imagePullPolicy: Always
           ports:
             - containerPort: 80
