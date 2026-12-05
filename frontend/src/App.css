@@ -1,0 +1,180 @@
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  background: #f5f7fa;
+  color: #333;
+}
+
+.app {
+  max-width: 900px;
+  margin: 0 auto;
+  padding: 0 1rem;
+}
+
+.app-header {
+  background: #1a73e8;
+  color: white;
+  padding: 1.5rem 2rem;
+  border-radius: 0 0 12px 12px;
+  margin-bottom: 2rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 1rem;
+}
+
+.app-header h1 {
+  font-size: 1.75rem;
+  font-weight: 700;
+}
+
+.health-badge {
+  padding: 0.4rem 1rem;
+  border-radius: 20px;
+  font-size: 0.875rem;
+  font-weight: 500;
+}
+
+.health-badge.healthy {
+  background: #34a853;
+}
+
+.health-badge.unhealthy {
+  background: #ea4335;
+}
+
+.app-main {
+  display: grid;
+  gap: 2rem;
+}
+
+.add-item-section,
+.items-section {
+  background: white;
+  border-radius: 12px;
+  padding: 1.5rem;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+}
+
+h2 {
+  font-size: 1.25rem;
+  margin-bottom: 1rem;
+  color: #1a1a2e;
+}
+
+.item-form {
+  display: flex;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.item-form input {
+  flex: 1;
+  min-width: 150px;
+  padding: 0.6rem 1rem;
+  border: 1px solid #ddd;
+  border-radius: 8px;
+  font-size: 0.95rem;
+  outline: none;
+  transition: border-color 0.2s;
+}
+
+.item-form input:focus {
+  border-color: #1a73e8;
+}
+
+.item-form button {
+  padding: 0.6rem 1.5rem;
+  background: #1a73e8;
+  color: white;
+  border: none;
+  border-radius: 8px;
+  font-size: 0.95rem;
+  cursor: pointer;
+  transition: background 0.2s;
+  white-space: nowrap;
+}
+
+.item-form button:hover:not(:disabled) {
+  background: #1557b0;
+}
+
+.item-form button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.error {
+  color: #ea4335;
+  margin-top: 0.75rem;
+  font-size: 0.9rem;
+}
+
+.empty {
+  color: #888;
+  font-style: italic;
+}
+
+.item-list {
+  list-style: none;
+  display: grid;
+  gap: 0.75rem;
+}
+
+.item-card {
+  border: 1px solid #e8eaed;
+  border-radius: 8px;
+  padding: 1rem 1.25rem;
+  transition: box-shadow 0.2s;
+}
+
+.item-card:hover {
+  box-shadow: 0 2px 8px rgba(26, 115, 232, 0.15);
+}
+
+.item-card h3 {
+  font-size: 1rem;
+  margin-bottom: 0.25rem;
+  color: #1a1a2e;
+}
+
+.item-card p {
+  color: #555;
+  font-size: 0.9rem;
+  margin-bottom: 0.5rem;
+}
+
+.item-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 0.5rem;
+}
+
+.item-id {
+  font-size: 0.75rem;
+  color: #aaa;
+  font-family: monospace;
+}
+
+.delete-btn {
+  padding: 0.3rem 0.8rem;
+  background: transparent;
+  color: #ea4335;
+  border: 1px solid #ea4335;
+  border-radius: 6px;
+  font-size: 0.8rem;
+  cursor: pointer;
+  transition: background 0.2s, color 0.2s;
+}
+
+.delete-btn:hover {
+  background: #ea4335;
+  color: white;
+}
