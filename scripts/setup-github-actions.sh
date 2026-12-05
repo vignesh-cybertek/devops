@@ -1,46 +1,54 @@
 #!/usr/bin/env bash
-# Run this once to create a GCP service account for GitHub Actions CI/CD
-# and add its key as a GitHub secret.
+# Run this once to configure Workload Identity Federation for GitHub Actions.
+# No service account key is created — authentication is keyless via OIDC.
 #
-# Prerequisites:
-#   gcloud CLI authenticated
-#   gh CLI authenticated (gh auth login)
+# Prerequisite: gcloud CLI authenticated
+#   gcloud auth login
+#   gcloud config set project project-2ebacf4c-df2d-4e62-b11
 
 set -euo pipefail
 
 PROJECT_ID="project-2ebacf4c-df2d-4e62-b11"
-SA_NAME="github-actions-cicd"
-SA_EMAIL="${SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
+SA_EMAIL="github-actions-cicd@${PROJECT_ID}.iam.gserviceaccount.com"
+POOL="terraform-pool"
 REPO="vignesh-cybertek/devops"
-KEY_FILE="/tmp/github-actions-sa-key.json"
 
-echo "Creating service account..."
-gcloud iam service-accounts create "$SA_NAME" \
-  --display-name="GitHub Actions CI/CD" \
-  --project="$PROJECT_ID"
-
-echo "Granting Artifact Registry write permission..."
-gcloud projects add-iam-policy-binding "$PROJECT_ID" \
-  --member="serviceAccount:${SA_EMAIL}" \
-  --role="roles/artifactregistry.writer"
-
-echo "Granting Storage Object Viewer (for Cloud Build cache)..."
-gcloud projects add-iam-policy-binding "$PROJECT_ID" \
-  --member="serviceAccount:${SA_EMAIL}" \
-  --role="roles/storage.objectViewer"
-
-echo "Creating service account key..."
-gcloud iam service-accounts keys create "$KEY_FILE" \
-  --iam-account="$SA_EMAIL"
-
-echo "Adding key as GitHub secret GCP_SA_KEY..."
-gh secret set GCP_SA_KEY \
-  --repo="$REPO" \
-  --body="$(cat $KEY_FILE)"
-
-echo "Cleaning up local key file..."
-rm "$KEY_FILE"
+echo "Step 1 — Creating GitHub OIDC provider in existing WIF pool..."
+gcloud iam workload-identity-pools providers create-oidc github-actions \
+  --project="$PROJECT_ID" \
+  --location=global \
+  --workload-identity-pool="$POOL" \
+  --issuer-uri="https://token.actions.githubusercontent.com" \
+  --attribute-mapping="google.subject=assertion.sub,attribute.repository=assertion.repository,attribute.ref=assertion.ref" \
+  --attribute-condition="assertion.repository=='${REPO}'"
 
 echo ""
-echo "Done. GitHub Actions can now push images to Artifact Registry."
-echo "Service account: $SA_EMAIL"
+echo "Step 2 — Allowing GitHub Actions to impersonate the service account..."
+POOL_RESOURCE=$(gcloud iam workload-identity-pools describe "$POOL" \
+  --project="$PROJECT_ID" \
+  --location=global \
+  --format="value(name)")
+
+gcloud iam service-accounts add-iam-policy-binding "$SA_EMAIL" \
+  --project="$PROJECT_ID" \
+  --role="roles/iam.workloadIdentityUser" \
+  --member="principalSet://iam.googleapis.com/${POOL_RESOURCE}/attribute.repository/${REPO}"
+
+echo ""
+echo "Step 3 — Fetching the provider resource name for the workflow..."
+PROVIDER=$(gcloud iam workload-identity-pools providers describe github-actions \
+  --project="$PROJECT_ID" \
+  --location=global \
+  --workload-identity-pool="$POOL" \
+  --format="value(name)")
+
+echo ""
+echo "============================================================"
+echo "Setup complete. No GitHub secrets needed — authentication is keyless."
+echo ""
+echo "WIF_PROVIDER value (already set in deploy.yaml):"
+echo "  $PROVIDER"
+echo ""
+echo "WIF_SA value (already set in deploy.yaml):"
+echo "  $SA_EMAIL"
+echo "============================================================"
