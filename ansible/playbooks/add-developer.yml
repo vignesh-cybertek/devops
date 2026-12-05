@@ -1,0 +1,91 @@
+---
+# ansible/playbooks/add-developer.yml
+# Grants a new developer access to:
+#   - GCP project (viewer + GKE developer role)
+#   - Kubernetes cluster (read-only kubeconfig)
+#
+# Usage:
+#   ansible-playbook playbooks/add-developer.yml -i inventory/hosts.ini \
+#     -e "developer_email=newdev@example.com developer_name=newdev"
+
+- name: Add developer access
+  hosts: gke
+  gather_facts: false
+
+  vars:
+    developer_email: ""    # pass with -e "developer_email=..."
+    developer_name: ""     # pass with -e "developer_name=..."
+
+  pre_tasks:
+    - name: Validate required variables
+      fail:
+        msg: "developer_email and developer_name are required. Pass with -e."
+      when: developer_email == "" or developer_name == ""
+
+  tasks:
+
+    # ── GCP IAM ───────────────────────────────────────────────────────────
+    - name: Grant GCP project viewer role
+      command: >
+        gcloud projects add-iam-policy-binding {{ project_id }}
+        --member="user:{{ developer_email }}"
+        --role="roles/viewer"
+
+    - name: Grant GKE developer role (get credentials, list pods)
+      command: >
+        gcloud projects add-iam-policy-binding {{ project_id }}
+        --member="user:{{ developer_email }}"
+        --role="roles/container.developer"
+
+    # ── Kubernetes kubeconfig ─────────────────────────────────────────────
+    - name: Configure kubectl for the cluster
+      command: >
+        gcloud container clusters get-credentials {{ cluster_name }}
+        --zone {{ cluster_zone }}
+        --project {{ project_id }}
+      changed_when: false
+
+    - name: Create read-only ClusterRole for developers
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: ClusterRole
+          metadata:
+            name: developer-readonly
+          rules:
+            - apiGroups: ["", "apps", "networking.k8s.io"]
+              resources: ["pods", "deployments", "services", "ingresses", "configmaps"]
+              verbs: ["get", "list", "watch"]
+            - apiGroups: [""]
+              resources: ["pods/log"]
+              verbs: ["get", "list"]
+
+    - name: Bind developer to read-only ClusterRole
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: ClusterRoleBinding
+          metadata:
+            name: "developer-{{ developer_name }}"
+          subjects:
+            - kind: User
+              name: "{{ developer_email }}"
+              apiGroup: rbac.authorization.k8s.io
+          roleRef:
+            kind: ClusterRole
+            name: developer-readonly
+            apiGroup: rbac.authorization.k8s.io
+
+    - name: Confirm access granted
+      debug:
+        msg:
+          - "Access granted to {{ developer_email }}"
+          - "GCP roles: roles/viewer, roles/container.developer"
+          - "Kubernetes: developer-readonly (get/list pods, deployments, services, logs)"
+          - ""
+          - "Developer can now run:"
+          - "  gcloud container clusters get-credentials {{ cluster_name }} --zone {{ cluster_zone }} --project {{ project_id }}"
+          - "  kubectl get pods"
+          - "  kubectl logs -l app=backend"

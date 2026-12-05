@@ -5,26 +5,26 @@
 This guide covers deploying the Sample POC application (FastAPI backend + React frontend) to a 3-node GKE cluster using Artifact Registry and ArgoCD for GitOps continuous deployment.
 
 **Stack:**
-- Backend: FastAPI + SQLite (Python 3.11)
+- Backend: FastAPI + PostgreSQL (Python 3.11)
 - Frontend: React + Vite (served via nginx)
+- Database: PostgreSQL 16 in a separate pod with PersistentVolumeClaim
 - Cluster: GKE on GCP (3 × e2-medium nodes)
 - Registry: Artifact Registry (`us-central1-docker.pkg.dev`)
 - GitOps: ArgoCD (watches `k8s/` in GitHub, auto-syncs to cluster)
+- CI/CD: GitHub Actions (builds images, updates manifests, triggers ArgoCD)
 - IaC: Terraform (state in HCP Terraform / app.terraform.io)
 
-**How ArgoCD fits in:**
+**Full CI/CD + GitOps flow:**
 
 ```
-You push code change
+Developer pushes code to main branch
         │
         ▼
-Build & push image to Artifact Registry (with versioned tag)
+GitHub Actions triggered (deploy.yaml)
         │
-        ▼
-Update image tag in k8s/backend-deployment.yaml
-        │
-        ▼
-git commit + git push → github.com/vignesh-cybertek/devops
+        ├── detects changed files (backend/ or frontend/)
+        ├── builds Docker image (linux/amd64) → pushes to Artifact Registry
+        └── updates image tag in k8s/backend-deployment.yaml → git push [skip ci]
         │
         ▼
 ArgoCD detects manifest change (polls every ~3 min)
@@ -33,10 +33,10 @@ ArgoCD detects manifest change (polls every ~3 min)
 ArgoCD applies updated Deployment to GKE
         │
         ▼
-GKE rolling restart — pulls new image, zero downtime
+GKE rolling restart — init container waits for postgres → backend starts → zero downtime
 ```
 
-> ArgoCD watches **only** the `k8s/` manifests — not your source code. Changing `main.py` alone does nothing. The trigger is a changed image tag in the manifest pushed to Git.
+> GitHub Actions authenticates to GCP via **Workload Identity Federation** — no service account keys are created (blocked by org policy). ArgoCD watches **only** the `k8s/` manifests. The trigger is a changed image tag pushed to Git by the CI pipeline.
 
 ---
 
@@ -391,6 +391,24 @@ Each command uploads the source directory to GCP, builds the image using the `Do
 
 Two deployment methods are available. Use either independently or both — they manage the same `k8s/` manifests.
 
+**k8s/ manifest inventory:**
+
+| File | Kind | Details |
+|---|---|---|
+| `configmap.yaml` | ConfigMap | `DB_HOST`, `DB_PORT` for backend |
+| `postgres-secret.yaml` | Secret | DB credentials |
+| `postgres-deployment.yaml` | PVC + Deployment | PostgreSQL 16, 5Gi persistent disk |
+| `postgres-service.yaml` | Service | ClusterIP `:5432` — internal only |
+| `backend-deployment.yaml` | Deployment | 2 replicas, init container, resource limits |
+| `backend-service.yaml` | Service | ClusterIP `:8000` |
+| `frontend-deployment.yaml` | Deployment | 2 replicas, resource limits |
+| `frontend-service.yaml` | Service | NodePort `:30080` |
+| `ingress.yaml` | Ingress | nginx, `/api` → backend, `/` → frontend |
+| `hpa.yaml` | HorizontalPodAutoscaler | backend 2–5 replicas, frontend 2–4 replicas |
+| `network-policy.yaml` | NetworkPolicy | Only backend pods can reach postgres |
+
+> **Deploy order matters** — PostgreSQL must be ready before the backend starts (backend calls `init_db()` on startup). The init container handles this automatically, but on first deploy apply postgres resources first.
+
 ---
 
 ### Option A — Manual Deployment (kubectl)
@@ -398,17 +416,16 @@ Two deployment methods are available. Use either independently or both — they 
 Best for: quick one-off deploys, testing, debugging.
 
 ```bash
+# First apply — postgres must come up before backend
+kubectl apply -f k8s/postgres-secret.yaml
+kubectl apply -f k8s/configmap.yaml
+kubectl apply -f k8s/postgres-deployment.yaml
+kubectl apply -f k8s/postgres-service.yaml
+kubectl wait --for=condition=ready pod -l app=postgres --timeout=60s
+
+# Apply everything else
 kubectl apply -f k8s/
 ```
-
-This creates:
-| Resource | Kind | Details |
-|---|---|---|
-| `backend-deployment` | Deployment | 2 replicas, port 8000 |
-| `backend-service` | Service | ClusterIP, port 8000 |
-| `frontend-deployment` | Deployment | 2 replicas, port 80 |
-| `frontend-service` | Service | NodePort 30080 |
-| `sample-poc-ingress` | Ingress | nginx, routes `/api/*` → backend, `/*` → frontend |
 
 Update a deployment after a new image push:
 ```bash
@@ -430,7 +447,9 @@ Once configured, deploying a code change is:
 Edit code → build image (versioned tag) → update k8s manifest → git push → ArgoCD syncs
 ```
 
-See **Step 9 — Deploy a Code Change** for the full workflow.
+With the CI/CD pipeline (Step 11), the build and manifest update happen automatically on every `git push`.
+
+See **Step 7 — Deploy a Code Change** for the full workflow.
 
 ---
 
@@ -992,6 +1011,126 @@ kubectl logs <pod-name>
 ```bash
 kubectl get nodes
 ```
+
+---
+
+## Step 11 — CI/CD Pipeline (GitHub Actions)
+
+The CI/CD pipeline automates everything that was previously done manually: build Docker images, push to Artifact Registry, update image tags in manifests, and push to Git — which triggers ArgoCD to deploy.
+
+### How it works
+
+```
+git push to main
+        │
+        ▼
+GitHub Actions: deploy.yaml triggered
+        │
+        ├── Job 1: detect changed paths (backend/ or frontend/)
+        │
+        ├── Job 2: build-backend (if backend/ changed)
+        │     Authenticates to GCP via Workload Identity Federation (no key file)
+        │     docker buildx build --platform linux/amd64 → push to Artifact Registry
+        │
+        ├── Job 3: build-frontend (if frontend/ changed)
+        │     same as above for frontend
+        │
+        └── Job 4: update-manifests
+              sed image tag in k8s/*.yaml
+              git commit -m "ci: update image tags [skip ci]"
+              git push → ArgoCD detects change → deploys to GKE
+```
+
+### Authentication — Workload Identity Federation
+
+Service account key creation is blocked by org policy (`constraints/iam.disableServiceAccountKeyCreation`). The pipeline uses **Workload Identity Federation (WIF)** — keyless authentication via GitHub's OIDC token.
+
+```
+GitHub Actions job starts
+        │  GitHub issues short-lived OIDC token
+        │  (proves: "I am repo vignesh-cybertek/devops, branch main")
+        ▼
+GCP WIF Provider (terraform-pool/github-actions)
+        │  validates token, exchanges for GCP access token
+        ▼
+GitHub Actions can call Artifact Registry API
+        │  no key file, no secret in GitHub, no long-lived credential
+```
+
+| Component | Value |
+|---|---|
+| WIF Pool | `terraform-pool` (shared with Terraform Cloud) |
+| WIF Provider | `projects/346069403420/locations/global/workloadIdentityPools/terraform-pool/providers/github-actions` |
+| Service Account | `github-actions-cicd@project-2ebacf4c-df2d-4e62-b11.iam.gserviceaccount.com` |
+| SA Role | `roles/artifactregistry.writer` |
+
+### One-time setup
+
+```bash
+bash scripts/setup-github-actions.sh
+```
+
+This creates the GitHub OIDC provider in the WIF pool and binds it to the service account. No GitHub secrets need to be configured — authentication is fully keyless.
+
+### Pipeline files
+
+| File | Purpose |
+|---|---|
+| `.github/workflows/deploy.yaml` | Main CI/CD — build, push, update manifests |
+| `.github/workflows/pr-validate.yaml` | PR checks — lint, k8s manifest validation, frontend build |
+
+### Trigger the pipeline
+
+```bash
+git add .
+git commit -m "feat: your change"
+git push
+```
+
+Monitor at: `https://github.com/vignesh-cybertek/devops/actions`
+
+After Job 4 completes, ArgoCD detects the manifest change and deploys within ~3 minutes.
+
+### Path-based filtering
+
+The pipeline only rebuilds what changed — saves 2–3 minutes per push:
+
+| Files changed | Jobs that run |
+|---|---|
+| `backend/**` only | build-backend + update-manifests |
+| `frontend/**` only | build-frontend + update-manifests |
+| Both | build-backend + build-frontend + update-manifests |
+| `k8s/**` only | No build — ArgoCD syncs directly |
+
+### GitHub Actions and ArgoCD — how they work together
+
+A common question: **if GitHub Actions is the CI/CD pipeline, is ArgoCD still needed?**
+
+Yes — they serve different roles and hand off at a specific point:
+
+```
+GitHub Actions (Build side)        ArgoCD (Deploy side)
+────────────────────────────       ──────────────────────────────
+Triggered by: git push             Triggered by: manifest change in Git
+Builds Docker image                Watches k8s/ folder in GitHub
+Pushes to Artifact Registry        Detects changed image tag
+Updates image tag in YAML   ──→    Runs kubectl apply inside GKE
+Commits + pushes to Git            Rolling update — zero downtime
+```
+
+**The handoff point is Job 4** — when GitHub Actions pushes the updated `k8s/backend-deployment.yaml` to Git, ArgoCD picks it up and does the actual deployment. GitHub Actions never touches the cluster directly.
+
+**Why not have GitHub Actions run `kubectl apply` directly?**
+
+| | kubectl from GitHub Actions | ArgoCD (GitOps) |
+|---|---|---|
+| Cluster credentials in pipeline | Needs kubeconfig secret in GitHub | Not needed — ArgoCD runs inside GKE |
+| Source of truth | Pipeline run | Git repo |
+| Drift detection | None | Detects + auto-reverts manual changes |
+| Rollback | Re-run pipeline with old tag | `git revert` → auto-syncs |
+| Visibility | GitHub Actions logs only | ArgoCD UI + health graph |
+
+The key security benefit: **GitHub Actions never has direct cluster access**. No kubeconfig, no GKE credentials stored in GitHub. ArgoCD (running inside the cluster) pulls changes from Git — the pipeline only writes to Git and Artifact Registry.
 
 ---
 

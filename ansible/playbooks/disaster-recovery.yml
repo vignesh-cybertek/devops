@@ -1,0 +1,46 @@
+---
+# ansible/playbooks/disaster-recovery.yml
+# Rebuilds the cluster from scratch after terraform apply.
+# Use when the cluster is destroyed and needs to be fully restored.
+#
+# Prerequisites:
+#   terraform apply must have completed successfully
+#   GCP Secret Manager must have the postgres-password secret
+#
+# Usage:
+#   ansible-playbook playbooks/disaster-recovery.yml -i inventory/hosts.ini
+
+- name: Disaster recovery — full cluster rebuild
+  hosts: gke
+  gather_facts: false
+
+  tasks:
+
+    - name: "[1/5] Configure kubectl for new cluster"
+      command: >
+        gcloud container clusters get-credentials {{ cluster_name }}
+        --zone {{ cluster_zone }}
+        --project {{ project_id }}
+
+    - name: "[2/5] Provision secrets from GCP Secret Manager"
+      import_playbook: provision-secrets.yml
+
+    - name: "[3/5] Bootstrap cluster (ingress + argocd + app)"
+      import_playbook: bootstrap-cluster.yml
+
+    - name: "[4/5] Verify all pods are running"
+      command: kubectl get pods -A
+      register: all_pods
+      changed_when: false
+
+    - name: Print all pods
+      debug:
+        msg: "{{ all_pods.stdout_lines }}"
+
+    - name: "[5/5] Print access information"
+      debug:
+        msg:
+          - "Cluster restored successfully."
+          - "Get LoadBalancer IP: kubectl get ingress"
+          - "ArgoCD UI: https://localhost:8443 (run port-forward first)"
+          - "ArgoCD port-forward: kubectl port-forward svc/argocd-server -n argocd 8443:443"

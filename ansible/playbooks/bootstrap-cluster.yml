@@ -1,0 +1,174 @@
+---
+# ansible/playbooks/bootstrap-cluster.yml
+# Run once after terraform apply to make the cluster fully operational.
+# Safe to re-run — all tasks are idempotent.
+#
+# Usage:
+#   ansible-playbook playbooks/bootstrap-cluster.yml -i inventory/hosts.ini
+
+- name: Bootstrap GKE cluster
+  hosts: gke
+  gather_facts: false
+
+  tasks:
+
+    # ── Step 1: Configure kubectl ──────────────────────────────────────────
+    - name: Configure kubectl credentials for GKE cluster
+      command: >
+        gcloud container clusters get-credentials {{ cluster_name }}
+        --zone {{ cluster_zone }}
+        --project {{ project_id }}
+      changed_when: false
+
+    - name: Verify kubectl connection
+      command: kubectl cluster-info
+      changed_when: false
+
+    # ── Step 2: Install nginx Ingress Controller ───────────────────────────
+    - name: Check if ingress-nginx is already installed
+      command: kubectl get namespace ingress-nginx
+      register: ingress_ns
+      ignore_errors: true
+      changed_when: false
+
+    - name: Install nginx Ingress Controller
+      command: >
+        kubectl apply -f
+        https://raw.githubusercontent.com/kubernetes/ingress-nginx/{{ ingress_nginx_version }}/deploy/static/provider/cloud/deploy.yaml
+      when: ingress_ns.rc != 0
+
+    - name: Wait for ingress controller to be ready
+      command: >
+        kubectl wait --namespace ingress-nginx
+        --for=condition=ready pod
+        --selector=app.kubernetes.io/component=controller
+        --timeout=120s
+      changed_when: false
+
+    # ── Step 3: Install ArgoCD ─────────────────────────────────────────────
+    - name: Check if argocd namespace exists
+      command: kubectl get namespace {{ argocd_namespace }}
+      register: argocd_ns
+      ignore_errors: true
+      changed_when: false
+
+    - name: Create argocd namespace
+      command: kubectl create namespace {{ argocd_namespace }}
+      when: argocd_ns.rc != 0
+
+    - name: Check if ArgoCD is already installed
+      command: kubectl get deployment argocd-server -n {{ argocd_namespace }}
+      register: argocd_installed
+      ignore_errors: true
+      changed_when: false
+
+    - name: Install ArgoCD
+      command: >
+        kubectl apply -n {{ argocd_namespace }} -f
+        https://raw.githubusercontent.com/argoproj/argo-cd/{{ argocd_version }}/manifests/install.yaml
+      when: argocd_installed.rc != 0
+
+    - name: Wait for ArgoCD server to be ready
+      command: >
+        kubectl wait --for=condition=available deployment/argocd-server
+        -n {{ argocd_namespace }} --timeout=120s
+      changed_when: false
+
+    # ── Step 4: Retrieve ArgoCD admin password ─────────────────────────────
+    - name: Get ArgoCD initial admin password
+      shell: >
+        kubectl -n {{ argocd_namespace }} get secret argocd-initial-admin-secret
+        -o jsonpath="{.data.password}" | base64 -d
+      register: argocd_password
+      changed_when: false
+      no_log: true
+
+    # ── Step 5: Port-forward ArgoCD (background) ──────────────────────────
+    - name: Check if port-forward is already running
+      command: pgrep -f "kubectl port-forward svc/argocd-server"
+      register: pf_check
+      ignore_errors: true
+      changed_when: false
+
+    - name: Start ArgoCD port-forward in background
+      shell: >
+        kubectl port-forward svc/argocd-server
+        -n {{ argocd_namespace }} 8443:443 &>/tmp/argocd-pf.log &
+      when: pf_check.rc != 0
+
+    - name: Wait for port-forward to be ready
+      wait_for:
+        host: localhost
+        port: 8443
+        timeout: 30
+      when: pf_check.rc != 0
+
+    # ── Step 6: Log in to ArgoCD CLI ──────────────────────────────────────
+    - name: Log in to ArgoCD
+      command: >
+        argocd login {{ argocd_server }}
+        --username admin
+        --password {{ argocd_password.stdout }}
+        --insecure
+        --grpc-web
+      changed_when: false
+      no_log: true
+
+    # ── Step 7: Connect Git repo to ArgoCD ────────────────────────────────
+    - name: Check if repo is already registered in ArgoCD
+      command: argocd repo list --grpc-web
+      register: argocd_repos
+      changed_when: false
+
+    - name: Add GitHub repo to ArgoCD
+      command: argocd repo add {{ argocd_repo }} --grpc-web
+      when: argocd_repo not in argocd_repos.stdout
+
+    # ── Step 8: Create ArgoCD Application ─────────────────────────────────
+    - name: Check if ArgoCD application exists
+      command: argocd app get {{ argocd_app_name }} --grpc-web
+      register: argocd_app
+      ignore_errors: true
+      changed_when: false
+
+    - name: Create ArgoCD Application
+      command: >
+        argocd app create {{ argocd_app_name }}
+        --repo {{ argocd_repo }}
+        --path {{ argocd_k8s_path }}
+        --dest-server https://kubernetes.default.svc
+        --dest-namespace default
+        --sync-policy automated
+        --auto-prune
+        --self-heal
+        --grpc-web
+      when: argocd_app.rc != 0
+
+    # ── Step 9: Apply Kubernetes manifests ────────────────────────────────
+    - name: Apply ConfigMap
+      command: kubectl apply -f {{ playbook_dir }}/../k8s/configmap.yaml
+
+    - name: Apply NetworkPolicy
+      command: kubectl apply -f {{ playbook_dir }}/../k8s/network-policy.yaml
+
+    - name: Apply HPA
+      command: kubectl apply -f {{ playbook_dir }}/../k8s/hpa.yaml
+
+    # ── Step 10: Trigger first ArgoCD sync ────────────────────────────────
+    - name: Trigger initial ArgoCD sync
+      command: argocd app sync {{ argocd_app_name }} --grpc-web
+      changed_when: false
+
+    - name: Wait for application to be healthy
+      command: argocd app wait {{ argocd_app_name }} --health --grpc-web
+      changed_when: false
+
+    # ── Summary ───────────────────────────────────────────────────────────
+    - name: Show ArgoCD application status
+      command: argocd app get {{ argocd_app_name }} --grpc-web
+      changed_when: false
+      register: app_status
+
+    - name: Print status
+      debug:
+        msg: "{{ app_status.stdout_lines }}"
