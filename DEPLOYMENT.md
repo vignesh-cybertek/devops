@@ -2,14 +2,41 @@
 
 ## Overview
 
-This guide covers deploying the Sample POC application (FastAPI backend + React frontend) to a 3-node GKE cluster using Google Container Registry.
+This guide covers deploying the Sample POC application (FastAPI backend + React frontend) to a 3-node GKE cluster using Artifact Registry and ArgoCD for GitOps continuous deployment.
 
 **Stack:**
 - Backend: FastAPI + SQLite (Python 3.11)
 - Frontend: React + Vite (served via nginx)
 - Cluster: GKE on GCP (3 × e2-medium nodes)
-- Registry: Google Container Registry (GCR)
+- Registry: Artifact Registry (`us-central1-docker.pkg.dev`)
+- GitOps: ArgoCD (watches `k8s/` in GitHub, auto-syncs to cluster)
 - IaC: Terraform (state in HCP Terraform / app.terraform.io)
+
+**How ArgoCD fits in:**
+
+```
+You push code change
+        │
+        ▼
+Build & push image to Artifact Registry (with versioned tag)
+        │
+        ▼
+Update image tag in k8s/backend-deployment.yaml
+        │
+        ▼
+git commit + git push → github.com/vignesh-cybertek/devops
+        │
+        ▼
+ArgoCD detects manifest change (polls every ~3 min)
+        │
+        ▼
+ArgoCD applies updated Deployment to GKE
+        │
+        ▼
+GKE rolling restart — pulls new image, zero downtime
+```
+
+> ArgoCD watches **only** the `k8s/` manifests — not your source code. Changing `main.py` alone does nothing. The trigger is a changed image tag in the manifest pushed to Git.
 
 ---
 
@@ -338,7 +365,7 @@ us-central1-docker.pkg.dev/.../sample-poc/frontend                          sha2
 
 ---
 
-### Option B — Build in GCP with Cloud Build (no Docker required)
+### Option B — Build in GCP with Cloud Build (no Docker required locally)
 
 Cloud Build runs the build in GCP itself — no local Docker needed and always produces AMD64 images:
 
@@ -354,47 +381,9 @@ gcloud builds submit \
   ./frontend
 ```
 
----
+Each command uploads the source directory to GCP, builds the image using the `Dockerfile`, and pushes it to Artifact Registry automatically. Always produces AMD64 images — no `--platform` flag needed.
 
-> This only needs to be run once per cluster. Verify it worked by checking pods are `Running` after a rollout restart.
-
----
-
-### Option B — Build in GCP with Cloud Build (no Docker required)
-
-Cloud Build runs the Docker build in GCP itself — no local Docker installation needed:
-
-```bash
-# Build and push backend
-gcloud builds submit \
-  --tag gcr.io/project-2ebacf4c-df2d-4e62-b11/sample-poc-backend:latest \
-  ./backend
-
-# Build and push frontend
-gcloud builds submit \
-  --tag gcr.io/project-2ebacf4c-df2d-4e62-b11/sample-poc-frontend:latest \
-  ./frontend
-```
-
-Each command uploads the source directory to GCP, builds the image using the `Dockerfile`, and pushes it to GCR automatically.
-
----
-
-### Redeploying after code changes
-
-When you update the backend or frontend code, rebuild and push the image then trigger a rolling restart:
-
-```bash
-# Rebuild and push
-docker build -t gcr.io/project-2ebacf4c-df2d-4e62-b11/sample-poc-backend:latest ./backend
-docker push gcr.io/project-2ebacf4c-df2d-4e62-b11/sample-poc-backend:latest
-
-# Rolling restart — replaces pods one at a time with zero downtime
-kubectl rollout restart deployment/backend-deployment
-
-# Watch the rollout
-kubectl rollout status deployment/backend-deployment
-```
+> For ongoing code changes with ArgoCD, see **Step 7**. For manual redeploys, see **Step 8**.
 
 ---
 
@@ -433,27 +422,28 @@ kubectl rollout restart deployment/frontend-deployment
 
 Best for: continuous deployment, audit trail, auto-healing.
 
-See **Step 5** (Install and Authenticate ArgoCD) and **Step 6** (Configure ArgoCD GitOps) for the full setup. Once configured, deploying is:
+ArgoCD watches the `k8s/` folder in Git and automatically syncs any manifest changes to the cluster. See **Step 5** (Install ArgoCD) and **Step 6** (Configure GitOps) for full setup.
 
-```bash
-# Build and push new image
-docker build -t gcr.io/project-2ebacf4c-df2d-4e62-b11/sample-poc-backend:latest ./backend
-docker push gcr.io/project-2ebacf4c-df2d-4e62-b11/sample-poc-backend:latest
+Once configured, deploying a code change is:
 
-# Commit and push — ArgoCD syncs automatically within ~3 minutes
-git add k8s/
-git commit -m "deploy: update backend"
-git push
-
-# Or trigger immediately
-argocd app sync sample-poc
 ```
+Edit code → build image (versioned tag) → update k8s manifest → git push → ArgoCD syncs
+```
+
+See **Step 9 — Deploy a Code Change** for the full workflow.
 
 ---
 
 ## Step 5 — Install and Authenticate ArgoCD
 
-ArgoCD is installed directly on the GKE cluster and accessed via CLI and browser.
+ArgoCD runs **inside the GKE cluster** as a set of pods. The CLI and browser UI on your machine connect to it via a port-forward tunnel — ArgoCD is not running locally.
+
+```
+Your machine (argocd CLI / browser)
+        │  kubectl port-forward localhost:8443
+        ▼
+argocd-server pod (GKE)  ──→  clones repo, syncs k8s manifests
+```
 
 ### 1. Create the ArgoCD namespace
 
@@ -467,7 +457,7 @@ kubectl create namespace argocd
 kubectl apply -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
 ```
 
-> **Note:** On GKE you may see an error about `applicationsets.argoproj.io` CRD exceeding the annotation size limit (262144 bytes). This is a known GKE constraint and does not affect core ArgoCD functionality — ApplicationSets are the only feature unavailable.
+> **Note:** On GKE you may see an error about `applicationsets.argoproj.io` CRD exceeding the annotation size limit (262144 bytes). This is a known GKE constraint — core ArgoCD functionality is unaffected.
 
 Wait for the server to be ready:
 
@@ -475,14 +465,13 @@ Wait for the server to be ready:
 kubectl wait --for=condition=available deployment/argocd-server -n argocd --timeout=120s
 ```
 
-Verify all pods are running:
+Verify all 7 pods are running:
 
 ```bash
 kubectl get pods -n argocd
 ```
 
-Expected output — all 7 pods should show `1/1 Running`:
-
+Expected:
 ```
 NAME                                               READY   STATUS    RESTARTS
 argocd-application-controller-0                    1/1     Running   0
@@ -507,15 +496,17 @@ kubectl -n argocd get secret argocd-initial-admin-secret \
   -o jsonpath="{.data.password}" | base64 -d && echo
 ```
 
+Save this password — you'll need it to log in.
+
 ### 5. Port-forward the ArgoCD server
 
-Port 8080 may already be in use — try 8443:
+Port 8080 may already be in use — use 8443:
 
 ```bash
 kubectl port-forward svc/argocd-server -n argocd 8443:443
 ```
 
-Run this in a background terminal or use `&` to keep it running while you work.
+Run this in a background terminal. The port-forward must stay running for CLI and UI access. It drops when the terminal closes — restart it the same way each session.
 
 ### 6. Log in via CLI
 
@@ -527,20 +518,17 @@ argocd login localhost:8443 \
 ```
 
 Expected output:
-
 ```
 'admin:login' logged in successfully
 Context 'localhost:8443' updated
 ```
 
 Verify:
-
 ```bash
 argocd account get-user-info
 ```
 
 Expected:
-
 ```
 Logged In: true
 Username: admin
@@ -554,12 +542,12 @@ Open `https://localhost:8443` in your browser, accept the self-signed cert warni
 ### 8. (Optional) Change the admin password
 
 ```bash
-argocd account update-password
+argocd account update-password --grpc-web
 ```
 
 ### 9. (Optional) Expose ArgoCD with a LoadBalancer
 
-Instead of port-forwarding every session, patch the service to use a LoadBalancer:
+Instead of port-forwarding every session, expose ArgoCD permanently:
 
 ```bash
 kubectl patch svc argocd-server -n argocd \
@@ -569,194 +557,312 @@ kubectl patch svc argocd-server -n argocd \
 kubectl get svc argocd-server -n argocd
 ```
 
-Then access at `https://<EXTERNAL_IP>` directly.
+Then access at `https://<EXTERNAL_IP>` directly — no port-forward needed.
 
 ---
 
 ## Step 6 — Configure ArgoCD GitOps
 
-ArgoCD is installed and authenticated (Step 5). This step connects it to your Git repository and creates the Application that auto-syncs the `k8s/` manifests to the cluster.
+ArgoCD is installed (Step 5). This step connects it to the GitHub repo and creates the Application that auto-syncs `k8s/` to the cluster.
 
-### Prerequisites
+### How it works
 
-- A GitHub account
-- A GitHub Personal Access Token (PAT) with `repo` scope
-  - Go to GitHub → Settings → Developer settings → Personal access tokens → Tokens (classic) → Generate new token
-  - Select scope: `repo` (full control of private repositories)
-  - Copy the token — you won't see it again
+```
+github.com/vignesh-cybertek/devops  (k8s/ folder)
+        │
+        │  ArgoCD polls every ~3 minutes
+        ▼
+argocd-repo-server pulls latest manifests
+        │
+        ▼
+argocd-application-controller diffs Git vs cluster
+        │  if different →
+        ▼
+kubectl apply — cluster matches Git
+```
 
----
+> **Important:** ArgoCD's repo-server pod (running in GKE) is what clones the repo — not your machine. The repo must be reachable from GCP. This is why we use a public GitHub repo (`github.com`) rather than the internal SAP GitHub (`github.tools.sap`) which is not accessible from GCP.
 
 ### 1. Push the project to GitHub
 
-The project is not yet in a Git repository. Initialise one and push to GitHub.
-
 ```bash
-# From the project root
 git init
 git add .
 git commit -m "initial commit"
-```
-
-Create a new repository on GitHub (do not initialise it with a README), then:
-
-```bash
-git remote add origin https://github.com/<your-username>/sample_poc.git
+git remote add origin https://github.com/vignesh-cybertek/devops.git
 git branch -M main
 git push -u origin main
 ```
 
-Verify the `k8s/` folder is visible on GitHub — ArgoCD will watch it.
+Verify `k8s/` is visible at `https://github.com/vignesh-cybertek/devops`.
 
----
+### 2. Connect the repo to ArgoCD
 
-### 2. Connect the Git repository to ArgoCD
-
-```bash
-argocd repo add https://github.com/<your-username>/sample_poc \
-  --username <your-github-username> \
-  --password <your-github-pat>
-```
-
-Verify the repo was added:
+For a **public** repo no credentials are needed:
 
 ```bash
-argocd repo list
+argocd repo add https://github.com/vignesh-cybertek/devops.git --grpc-web
 ```
 
-Expected output:
-
-```
-TYPE  NAME  REPO                                            INSECURE  STATUS      MESSAGE
-git         https://github.com/<your-username>/sample_poc  false     Successful
+Verify:
+```bash
+argocd repo list --grpc-web
 ```
 
----
+Expected:
+```
+TYPE  REPO                                              STATUS      MESSAGE
+git   https://github.com/vignesh-cybertek/devops.git  Successful
+```
 
 ### 3. Create the ArgoCD Application
 
-This tells ArgoCD to watch the `k8s/` folder and sync it to the cluster:
-
 ```bash
 argocd app create sample-poc \
-  --repo https://github.com/<your-username>/sample_poc \
+  --repo https://github.com/vignesh-cybertek/devops.git \
   --path k8s \
   --dest-server https://kubernetes.default.svc \
   --dest-namespace default \
   --sync-policy automated \
   --auto-prune \
-  --self-heal
+  --self-heal \
+  --grpc-web
 ```
 
 | Flag | What it does |
 |---|---|
-| `--path k8s` | Watch the `k8s/` folder in the repo |
-| `--dest-namespace default` | Deploy resources into the `default` namespace |
-| `--sync-policy automated` | Auto-deploy whenever Git changes are detected |
-| `--auto-prune` | Delete cluster resources that are removed from Git |
-| `--self-heal` | Re-sync if someone manually modifies the cluster |
-
----
+| `--path k8s` | Watch the `k8s/` folder only |
+| `--dest-namespace default` | Deploy into the `default` namespace |
+| `--sync-policy automated` | Auto-deploy on every Git change detected |
+| `--auto-prune` | Delete cluster resources removed from Git |
+| `--self-heal` | Re-sync if cluster state drifts from Git |
 
 ### 4. Trigger the first sync
 
-ArgoCD auto-syncs on a ~3-minute poll interval. Trigger it immediately:
-
 ```bash
-argocd app sync sample-poc
+argocd app sync sample-poc --grpc-web
 ```
 
-Watch the sync progress:
-
+Watch progress:
 ```bash
-argocd app wait sample-poc --health
+argocd app wait sample-poc --health --grpc-web
 ```
 
----
-
-### 5. Verify the application
+### 5. Verify
 
 ```bash
-argocd app get sample-poc
+argocd app get sample-poc --grpc-web
 ```
 
-Expected output:
-
+Expected:
 ```
 Name:               argocd/sample-poc
-Project:            default
-Server:             https://kubernetes.default.svc
-Namespace:          default
-URL:                https://localhost:8443/applications/sample-poc
-Repo:               https://github.com/<your-username>/sample_poc
-Target:
+Repo:               https://github.com/vignesh-cybertek/devops.git
 Path:               k8s
 Sync Policy:        Automated (Prune)
-Sync Status:        Synced to  (xxxxx)
+Sync Status:        Synced to  (cb75fc1)
 Health Status:      Healthy
 
-GROUP  KIND        NAMESPACE  NAME                  STATUS  HEALTH   HOOK  MESSAGE
-       Service     default    backend-service        Synced  Healthy        service unchanged
-       Service     default    frontend-service       Synced  Healthy        service unchanged
-apps   Deployment  default    backend-deployment     Synced  Healthy        deployment unchanged
-apps   Deployment  default    frontend-deployment    Synced  Healthy        deployment unchanged
-       Ingress     default    sample-poc-ingress     Synced  Healthy        ingress unchanged
+GROUP              KIND        NAMESPACE  NAME                 STATUS  HEALTH
+                   Service     default    backend-service      Synced  Healthy
+                   Service     default    frontend-service     Synced  Healthy
+apps               Deployment  default    backend-deployment   Synced  Healthy
+apps               Deployment  default    frontend-deployment  Synced  Healthy
+networking.k8s.io  Ingress     default    sample-poc-ingress   Synced  Healthy
 ```
-
-You can also view the visual resource graph in the UI at `https://localhost:8443`.
 
 ---
 
-### 6. Ongoing deployment workflow
+## Step 7 — Deploy a Code Change (ArgoCD GitOps)
 
-From this point on, deploying a code change is:
+This is the ongoing workflow for every backend or frontend change after ArgoCD is configured.
 
-**Backend:**
+### Why `:latest` tag doesn't work with ArgoCD
+
+ArgoCD detects changes by **diffing the Git manifest against the cluster**. If you rebuild and push `:latest` without changing the manifest, the YAML is identical — ArgoCD sees no diff and does nothing. You must use a **versioned tag** so the manifest changes on every deploy.
+
+```
+❌ Wrong:  image: .../backend:latest   (same tag every time — ArgoCD ignores it)
+✅ Correct: image: .../backend:a1b2c3d  (new tag every deploy — ArgoCD detects the diff)
+```
+
+### Backend deploy flow
+
+```
+1. Edit backend/main.py
+        │
+        ▼
+2. Build image tagged with git commit SHA
+        │
+        ▼
+3. Push image to Artifact Registry
+        │
+        ▼
+4. Update image tag in k8s/backend-deployment.yaml
+        │
+        ▼
+5. git commit + git push
+        │
+        ▼
+6. ArgoCD detects manifest change (~3 min) → applies to GKE
+        │
+        ▼
+7. GKE rolling restart — new pods start before old ones stop (zero downtime)
+```
+
+### Commands
+
 ```bash
-# 1. Rebuild and push (linux/amd64 required for GKE)
-docker buildx build --platform linux/amd64 --push \
-  -t us-central1-docker.pkg.dev/project-2ebacf4c-df2d-4e62-b11/sample-poc/backend:latest ./backend
+# 1. Get the current commit SHA as the image tag
+TAG=$(git rev-parse --short HEAD)
 
-# 2. Restart the deployment to pull the new image
+# 2. Build and push for linux/amd64 (required for GKE nodes)
+docker buildx build --platform linux/amd64 --push \
+  -t us-central1-docker.pkg.dev/project-2ebacf4c-df2d-4e62-b11/sample-poc/backend:$TAG \
+  ./backend
+
+# 3. Update the image tag in the manifest
+sed -i "" "s|sample-poc/backend:.*|sample-poc/backend:$TAG|" k8s/backend-deployment.yaml
+
+# 4. Commit and push — this is what triggers ArgoCD
+git add k8s/backend-deployment.yaml
+git commit -m "deploy: backend $TAG"
+git push
+
+# ArgoCD syncs automatically within ~3 minutes
+# To deploy immediately:
+argocd app sync sample-poc --grpc-web
+```
+
+### Frontend deploy flow
+
+```bash
+TAG=$(git rev-parse --short HEAD)
+
+docker buildx build --platform linux/amd64 --push \
+  -t us-central1-docker.pkg.dev/project-2ebacf4c-df2d-4e62-b11/sample-poc/frontend:$TAG \
+  ./frontend
+
+sed -i "" "s|sample-poc/frontend:.*|sample-poc/frontend:$TAG|" k8s/frontend-deployment.yaml
+
+git add k8s/frontend-deployment.yaml
+git commit -m "deploy: frontend $TAG"
+git push
+```
+
+### Monitor the rollout
+
+```bash
+# Watch ArgoCD sync status
+argocd app get sample-poc --grpc-web
+
+# Watch pods roll over
+kubectl get pods -w
+
+# Watch rollout complete
+kubectl rollout status deployment/backend-deployment
+```
+
+### Rollback
+
+Since every deploy is a git commit, rollback is just reverting the manifest change:
+
+```bash
+# Revert the last commit
+git revert HEAD
+git push
+
+# ArgoCD detects the revert and re-applies the previous image tag automatically
+```
+
+---
+
+## Step 8 — Manual Deployment (Without ArgoCD)
+
+Use this approach when ArgoCD is not set up or you need to deploy directly without committing to Git.
+
+### How it works
+
+```
+You push code change
+        │
+        ▼
+Build & push image to Artifact Registry
+        │
+        ▼
+kubectl set image (or kubectl apply) — directly updates the cluster
+        │
+        ▼
+GKE rolling restart — no git required
+```
+
+### Backend (manual)
+
+```bash
+# Build and push (use :latest or a specific tag)
+docker buildx build --platform linux/amd64 --push \
+  -t us-central1-docker.pkg.dev/project-2ebacf4c-df2d-4e62-b11/sample-poc/backend:latest \
+  ./backend
+
+# Option A: Force pods to restart and pull the latest image
 kubectl rollout restart deployment/backend-deployment
 
-# 3. Commit and push (keeps Git as source of truth)
-git add k8s/
-git commit -m "deploy: update backend"
-git push
+# Option B: Explicitly set a versioned tag in the deployment
+kubectl set image deployment/backend-deployment \
+  backend=us-central1-docker.pkg.dev/project-2ebacf4c-df2d-4e62-b11/sample-poc/backend:v2
+
+# Watch the rollout
+kubectl rollout status deployment/backend-deployment
 ```
 
-**Frontend:**
+### Frontend (manual)
+
 ```bash
 docker buildx build --platform linux/amd64 --push \
-  -t us-central1-docker.pkg.dev/project-2ebacf4c-df2d-4e62-b11/sample-poc/frontend:latest ./frontend
+  -t us-central1-docker.pkg.dev/project-2ebacf4c-df2d-4e62-b11/sample-poc/frontend:latest \
+  ./frontend
+
 kubectl rollout restart deployment/frontend-deployment
-git add k8s/
-git commit -m "deploy: update frontend"
-git push
+kubectl rollout status deployment/frontend-deployment
 ```
 
-ArgoCD detects the Git push and syncs within ~3 minutes. To deploy immediately:
+### Apply manifest changes manually
+
+If you've edited YAML files in `k8s/` and want to apply them directly:
 
 ```bash
-argocd app sync sample-poc
+kubectl apply -f k8s/
+
+# Or a single file:
+kubectl apply -f k8s/backend-deployment.yaml
 ```
 
----
+### Manual rollback
 
-### ArgoCD vs manual kubectl
+```bash
+# Roll back to the previous ReplicaSet
+kubectl rollout undo deployment/backend-deployment
 
-| | Manual (`kubectl apply`) | ArgoCD (GitOps) |
+# Roll back to a specific revision
+kubectl rollout history deployment/backend-deployment   # find revision number
+kubectl rollout undo deployment/backend-deployment --to-revision=2
+```
+
+### Comparison
+
+| | Manual (`kubectl`) | ArgoCD (GitOps) |
 |---|---|---|
-| Deploy | Run command manually | Auto on Git push |
-| Audit trail | None | Full Git history |
+| Deploy trigger | Run command manually | Git push |
+| Audit trail | `kubectl rollout history` only | Full Git history |
 | Rollback | `kubectl rollout undo` | `git revert` + auto-sync |
 | Drift detection | None | Alerts + auto-heals |
-| Visibility | Terminal only | Visual UI + health status |
+| Visibility | Terminal only | Visual UI + health graph |
+| Source of truth | Cluster state | Git |
+| Best for | Quick fixes, testing | Production GitOps |
 
 ---
 
-## Step 7 — Install nginx Ingress Controller
+## Step 9 — Install nginx Ingress Controller
 
 The nginx ingress controller is a pod running inside the cluster that watches `Ingress` resources and provisions a GCP LoadBalancer with an external IP. Without it, `kubectl get ingress` shows no `ADDRESS`.
 
@@ -806,7 +912,7 @@ sample-poc-ingress   nginx   *       35.188.133.180    80      2m
 
 ---
 
-## Step 8 — Access the Frontend in a Browser
+## Step 10 — Access the Frontend in a Browser
 
 ### Prerequisites
 
