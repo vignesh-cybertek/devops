@@ -1,0 +1,67 @@
+---
+# playbooks/add-developer.yml
+# Grants a developer read-only kubectl access to a specific namespace via
+# a Kubernetes RoleBinding (uses GCP IAM group membership for authentication).
+#
+# Usage:
+#   ansible-playbook playbooks/add-developer.yml -i inventory/prod \
+#     -e "developer_email=alice@your-org.com developer_namespace=backend"
+
+- name: Grant developer namespace access
+  hosts: gke_control_plane
+  gather_facts: false
+
+  tasks:
+    - name: Validate required vars
+      assert:
+        that:
+          - developer_email is defined
+          - developer_namespace is defined
+        fail_msg: "Pass -e 'developer_email=x@y.com developer_namespace=ns'"
+
+    - name: Configure kubectl
+      import_role:
+        name: gke-credentials
+
+    - name: Ensure namespace exists
+      kubernetes.core.k8s_info:
+        kind: Namespace
+        name: "{{ developer_namespace }}"
+      register: ns_info
+      failed_when: ns_info.resources | length == 0
+
+    - name: Create read-only Role
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: Role
+          metadata:
+            name: developer-readonly
+            namespace: "{{ developer_namespace }}"
+          rules:
+            - apiGroups: ["", "apps", "batch"]
+              resources: ["pods", "pods/log", "deployments", "replicasets", "services", "configmaps", "jobs", "cronjobs", "events"]
+              verbs: ["get", "list", "watch"]
+
+    - name: Bind developer to read-only Role
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: RoleBinding
+          metadata:
+            name: "developer-{{ developer_email | regex_replace('[^a-z0-9]', '-') }}"
+            namespace: "{{ developer_namespace }}"
+          subjects:
+            - kind: User
+              name: "{{ developer_email }}"
+              apiGroup: rbac.authorization.k8s.io
+          roleRef:
+            kind: Role
+            name: developer-readonly
+            apiGroup: rbac.authorization.k8s.io
+
+    - name: Confirm binding
+      debug:
+        msg: "{{ developer_email }} has read-only access to namespace '{{ developer_namespace }}' on {{ cluster_name }}."

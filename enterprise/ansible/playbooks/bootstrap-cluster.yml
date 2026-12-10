@@ -1,0 +1,28 @@
+---
+# playbooks/bootstrap-cluster.yml
+# Run once after `terraform apply` on layers 03-compute and 04-workloads.
+# Installs all cluster-level tooling and wires up GitOps.
+# Safe to re-run — all tasks are idempotent.
+#
+# Usage:
+#   ansible-playbook playbooks/bootstrap-cluster.yml -i inventory/prod
+#   ansible-playbook playbooks/bootstrap-cluster.yml -i inventory/dev
+
+- name: Bootstrap enterprise GKE cluster
+  hosts: gke_control_plane
+  gather_facts: false
+
+  roles:
+    - role: gke-credentials
+    - role: namespaces
+    - role: cert-manager
+    - role: secrets
+    - role: workload-identity
+      vars:
+        workload_identity_bindings:
+          - ksa_name: backend
+            namespace: backend
+            gcp_sa_email: "ent-backend-sa@{{ project_id }}.iam.gserviceaccount.com"
+    - role: monitoring
+    - role: argocd
+    - role: dr

@@ -1,0 +1,157 @@
+name: Terraform Enterprise — Plan & Apply
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'enterprise/**'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'enterprise/**'
+
+env:
+  TF_VERSION: "1.8.0"
+
+jobs:
+  # ── GCP layers ─────────────────────────────────────────────────────────────
+  terraform-gcp:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+
+    strategy:
+      fail-fast: false
+      matrix:
+        layer:
+          - { name: "00-foundation/gcp", dir: "enterprise/layers/00-foundation",    var_prefix: "gcp" }
+          - { name: "01-networking/gcp", dir: "enterprise/layers/01-networking",    var_prefix: "gcp" }
+          - { name: "02-security/gcp",   dir: "enterprise/layers/02-security",      var_prefix: "gcp" }
+          - { name: "03-compute/gcp",    dir: "enterprise/layers/03-compute",       var_prefix: "gcp" }
+          - { name: "04-workloads/gcp",  dir: "enterprise/layers/04-workloads",     var_prefix: "gcp" }
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to GCP
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account:            ${{ secrets.GCP_CICD_SA }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Init
+        working-directory: ${{ matrix.layer.dir }}
+        run: terraform init -input=false
+
+      - name: Terraform Format Check
+        working-directory: ${{ matrix.layer.dir }}
+        run: terraform fmt -check -recursive
+
+      - name: Terraform Validate
+        working-directory: ${{ matrix.layer.dir }}
+        run: terraform validate
+
+      - name: Terraform Plan
+        id: plan
+        working-directory: ${{ matrix.layer.dir }}
+        run: |
+          terraform plan \
+            -var-file="../../environments/dev/common.tfvars" \
+            -var-file="../../environments/dev/overrides.tfvars" \
+            -out=tfplan \
+            -input=false
+
+      - name: Post Plan to PR
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: '**Terraform Plan — GCP `${{ matrix.layer.name }}`**\n```\n${{ steps.plan.outputs.stdout }}\n```'
+            })
+
+      - name: Terraform Apply
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        working-directory: ${{ matrix.layer.dir }}
+        run: terraform apply -auto-approve -input=false tfplan
+
+  # ── AWS layers ─────────────────────────────────────────────────────────────
+  terraform-aws:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+
+    strategy:
+      fail-fast: false
+      matrix:
+        layer:
+          - { name: "00-foundation/aws", dir: "enterprise/layers/00-foundation/aws" }
+          - { name: "01-networking/aws", dir: "enterprise/layers/01-networking/aws" }
+          - { name: "02-security/aws",   dir: "enterprise/layers/02-security/aws"   }
+          - { name: "03-compute/aws",    dir: "enterprise/layers/03-compute/aws"    }
+          - { name: "04-workloads/aws",  dir: "enterprise/layers/04-workloads/aws"  }
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_CICD_ROLE_ARN }}
+          aws-region:     ${{ secrets.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Init
+        working-directory: ${{ matrix.layer.dir }}
+        run: terraform init -input=false
+
+      - name: Terraform Format Check
+        working-directory: ${{ matrix.layer.dir }}
+        run: terraform fmt -check -recursive
+
+      - name: Terraform Validate
+        working-directory: ${{ matrix.layer.dir }}
+        run: terraform validate
+
+      - name: Terraform Plan
+        id: plan
+        working-directory: ${{ matrix.layer.dir }}
+        run: |
+          terraform plan \
+            -var-file="../../../environments/dev/aws/common.tfvars" \
+            -var-file="../../../environments/dev/aws/overrides.tfvars" \
+            -out=tfplan \
+            -input=false
+
+      - name: Post Plan to PR
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: '**Terraform Plan — AWS `${{ matrix.layer.name }}`**\n```\n${{ steps.plan.outputs.stdout }}\n```'
+            })
+
+      - name: Terraform Apply
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        working-directory: ${{ matrix.layer.dir }}
+        run: terraform apply -auto-approve -input=false tfplan

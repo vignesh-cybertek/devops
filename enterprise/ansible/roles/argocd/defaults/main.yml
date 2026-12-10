@@ -1,0 +1,4 @@
+---
+argocd_namespace: argocd
+argocd_version: v2.11.3
+argocd_server: localhost:8443

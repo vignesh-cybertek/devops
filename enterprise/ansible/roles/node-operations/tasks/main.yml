@@ -1,0 +1,38 @@
+---
+# Expects: target_node (string) passed as extra var
+#   ansible-playbook playbooks/node-drain.yml -e "target_node=gke-node-abc123"
+
+- name: Validate target_node is set
+  assert:
+    that: target_node is defined and target_node | length > 0
+    fail_msg: "Pass -e 'target_node=<node-name>' when running this role"
+
+- name: Check node exists
+  command: kubectl get node {{ target_node }}
+  changed_when: false
+
+- name: Cordon node (prevent new scheduling)
+  command: kubectl cordon {{ target_node }}
+  changed_when: true
+
+- name: Drain node (evict pods gracefully)
+  command: >
+    kubectl drain {{ target_node }}
+    --ignore-daemonsets
+    --delete-emptydir-data
+    --grace-period={{ eviction_grace_period }}
+    --timeout={{ drain_timeout }}s
+  register: drain_result
+  changed_when: true
+
+- name: Print drain output
+  debug:
+    msg: "{{ drain_result.stdout_lines }}"
+
+- name: Verify no non-DaemonSet pods remain on node
+  shell: >
+    kubectl get pods --all-namespaces --field-selector spec.nodeName={{ target_node }}
+    -o jsonpath='{.items[?(@.spec.tolerations[*].key!="node.kubernetes.io/unschedulable")].metadata.name}'
+  register: remaining_pods
+  changed_when: false
+  failed_when: remaining_pods.stdout | length > 0

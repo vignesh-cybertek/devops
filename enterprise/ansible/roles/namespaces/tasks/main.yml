@@ -1,0 +1,44 @@
+---
+- name: Ensure required namespaces exist
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: "{{ item }}"
+        labels:
+          managed-by: ansible
+          environment: "{{ environment }}"
+  loop: "{{ k8s_namespaces }}"
+
+- name: Apply default NetworkPolicy — deny all ingress per namespace
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: default-deny-ingress
+        namespace: "{{ item }}"
+      spec:
+        podSelector: {}
+        policyTypes:
+          - Ingress
+  loop: "{{ k8s_namespaces_strict | default([]) }}"
+  when: network_policy_strict | default(false)
+
+- name: Apply PodDisruptionBudget — backend
+  kubernetes.core.k8s:
+    state: "{{ 'present' if pdb_enabled | default(false) else 'absent' }}"
+    definition:
+      apiVersion: policy/v1
+      kind: PodDisruptionBudget
+      metadata:
+        name: backend-pdb
+        namespace: backend
+      spec:
+        minAvailable: 2
+        selector:
+          matchLabels:
+            app: backend

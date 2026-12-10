@@ -1,0 +1,20 @@
+---
+# playbooks/update-workload-identity.yml
+# Applies or updates Workload Identity annotations on Kubernetes service accounts.
+# Run this whenever a new workload is onboarded or a GCP SA email changes.
+#
+# Usage:
+#   ansible-playbook playbooks/update-workload-identity.yml -i inventory/prod
+
+- name: Sync Workload Identity bindings
+  hosts: gke_control_plane
+  gather_facts: false
+
+  roles:
+    - role: gke-credentials
+    - role: workload-identity
+      vars:
+        workload_identity_bindings:
+          - ksa_name: backend
+            namespace: backend
+            gcp_sa_email: "ent-backend-sa@{{ project_id }}.iam.gserviceaccount.com"

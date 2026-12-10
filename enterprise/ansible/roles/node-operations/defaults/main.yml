@@ -1,0 +1,3 @@
+---
+drain_timeout: 300
+eviction_grace_period: 30

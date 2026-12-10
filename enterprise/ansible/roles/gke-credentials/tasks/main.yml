@@ -1,0 +1,13 @@
+---
+- name: Fetch GKE credentials
+  command: >
+    gcloud container clusters get-credentials {{ cluster_name }}
+    --region {{ cluster_region }}
+    --project {{ project_id }}
+  changed_when: false
+
+- name: Verify kubectl connection
+  command: kubectl cluster-info --request-timeout=10s
+  changed_when: false
+  retries: 3
+  delay: 5

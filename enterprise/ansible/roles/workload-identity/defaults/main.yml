@@ -1,0 +1,6 @@
+---
+# workload_identity_bindings is a list of:
+#   - ksa_name: backend
+#     namespace: backend
+#     gcp_sa_email: ent-backend-sa@my-enterprise-prod.iam.gserviceaccount.com
+workload_identity_bindings: []

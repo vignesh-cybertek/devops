@@ -1,0 +1,5 @@
+---
+monitoring_namespace: monitoring
+prometheus_retention: 30d
+grafana_admin_secret: grafana-admin-password   # Secret Manager secret name
+alertmanager_enabled: true

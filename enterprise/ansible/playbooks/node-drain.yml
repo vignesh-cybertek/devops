@@ -1,0 +1,17 @@
+---
+# playbooks/node-drain.yml
+# Safely drains a GKE node for maintenance or replacement.
+# Always cordons before draining. Does NOT uncordon — that happens
+# automatically after a node pool upgrade or manual: kubectl uncordon <node>.
+#
+# Usage:
+#   ansible-playbook playbooks/node-drain.yml -i inventory/prod \
+#     -e "target_node=gke-enterprise-prod-general-abc12345-abcd"
+
+- name: Drain GKE node for maintenance
+  hosts: gke_control_plane
+  gather_facts: false
+
+  roles:
+    - role: gke-credentials
+    - role: node-operations

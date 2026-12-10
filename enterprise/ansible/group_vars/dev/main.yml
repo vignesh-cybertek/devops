@@ -1,0 +1,16 @@
+---
+# group_vars/dev/main.yml
+
+argocd_app_name: enterprise-dev
+argocd_target_revision: develop
+argocd_sync_policy: automated
+
+# Smaller resource budgets for dev
+prometheus_retention: 7d
+ingress_replica_count: 1
+
+# Lax network policy — allow wider internal access in dev
+network_policy_strict: false
+
+# Skip PodDisruptionBudget enforcement in dev
+pdb_enabled: false

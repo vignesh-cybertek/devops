@@ -1,0 +1,65 @@
+---
+- name: Fetch Grafana admin password from Secret Manager
+  command: >
+    gcloud secrets versions access latest
+    --secret={{ grafana_admin_secret }}
+    --project={{ project_id }}
+  register: grafana_password
+  changed_when: false
+  no_log: true
+
+- name: Install kube-prometheus-stack via Helm
+  kubernetes.core.helm:
+    name: kube-prometheus-stack
+    chart_ref: kube-prometheus-stack
+    chart_repo_url: https://prometheus-community.github.io/helm-charts
+    release_namespace: "{{ monitoring_namespace }}"
+    create_namespace: true
+    values:
+      grafana:
+        adminPassword: "{{ grafana_password.stdout }}"
+        persistence:
+          enabled: true
+          size: 10Gi
+        ingress:
+          enabled: "{{ environment != 'dev' }}"
+          annotations:
+            kubernetes.io/ingress.class: nginx
+            cert-manager.io/cluster-issuer: "letsencrypt-{{ environment }}"
+          hosts:
+            - "grafana.{{ environment }}.your-org.com"
+          tls:
+            - secretName: grafana-tls
+              hosts:
+                - "grafana.{{ environment }}.your-org.com"
+      prometheus:
+        prometheusSpec:
+          retention: "{{ prometheus_retention }}"
+          storageSpec:
+            volumeClaimTemplate:
+              spec:
+                resources:
+                  requests:
+                    storage: "{{ '100Gi' if environment == 'prod' else '20Gi' }}"
+          replicas: "{{ 2 if environment == 'prod' else 1 }}"
+      alertmanager:
+        enabled: "{{ alertmanager_enabled }}"
+        alertmanagerSpec:
+          replicas: "{{ 2 if environment == 'prod' else 1 }}"
+  no_log: true
+
+- name: Wait for Prometheus to be ready
+  kubernetes.core.k8s_info:
+    kind: StatefulSet
+    name: prometheus-kube-prometheus-stack-prometheus
+    namespace: "{{ monitoring_namespace }}"
+    wait: true
+    wait_condition:
+      type: Ready
+      status: "True"
+    wait_timeout: 300
+
+- name: Apply enterprise alert rules
+  kubernetes.core.k8s:
+    state: present
+    definition: "{{ lookup('template', 'alert-rules.yml.j2') | from_yaml }}"

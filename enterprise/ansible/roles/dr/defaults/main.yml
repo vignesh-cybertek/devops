@@ -1,0 +1,4 @@
+---
+dr_backup_bucket: "enterprise-dr-backups-{{ project_id }}"
+dr_namespace_list: [backend, frontend]
+dr_velero_namespace: velero

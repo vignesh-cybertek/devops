@@ -1,0 +1,25 @@
+---
+- name: Create Kubernetes service accounts with Workload Identity annotation
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: v1
+      kind: ServiceAccount
+      metadata:
+        name: "{{ item.ksa_name }}"
+        namespace: "{{ item.namespace }}"
+        annotations:
+          "{{ workload_identity_annotation }}": "{{ item.gcp_sa_email }}"
+        labels:
+          managed-by: ansible
+          environment: "{{ environment }}"
+  loop: "{{ workload_identity_bindings }}"
+
+- name: Verify Workload Identity annotation is set
+  command: >
+    kubectl get sa {{ item.ksa_name }} -n {{ item.namespace }}
+    -o jsonpath='{.metadata.annotations.iam\.gke\.io/gcp-service-account}'
+  register: wi_check
+  changed_when: false
+  failed_when: wi_check.stdout != item.gcp_sa_email
+  loop: "{{ workload_identity_bindings }}"

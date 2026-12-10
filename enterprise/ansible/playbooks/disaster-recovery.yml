@@ -1,0 +1,19 @@
+---
+# playbooks/disaster-recovery.yml
+# Installs Velero (if not present) and optionally triggers an on-demand backup.
+# Scheduled daily backups are created by the dr role automatically.
+#
+# Usage — install only:
+#   ansible-playbook playbooks/disaster-recovery.yml -i inventory/prod
+#
+# Usage — install + trigger immediate backup:
+#   ansible-playbook playbooks/disaster-recovery.yml -i inventory/prod \
+#     -e "dr_trigger_backup=true"
+
+- name: Configure disaster recovery (Velero backups)
+  hosts: gke_control_plane
+  gather_facts: true   # needs ansible_date_time for backup name
+
+  roles:
+    - role: gke-credentials
+    - role: dr

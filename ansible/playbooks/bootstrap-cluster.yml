@@ -10,6 +10,9 @@
   hosts: gke
   gather_facts: false
 
+  vars_files:
+    - ../group_vars/gke.yml
+
   tasks:
 
     # ── Step 1: Configure kubectl ──────────────────────────────────────────
@@ -35,7 +38,7 @@
       command: >
         kubectl apply -f
         https://raw.githubusercontent.com/kubernetes/ingress-nginx/{{ ingress_nginx_version }}/deploy/static/provider/cloud/deploy.yaml
-      when: ingress_ns.rc != 0
+      when: ingress_ns.failed | default(true)
 
     - name: Wait for ingress controller to be ready
       command: >
@@ -54,7 +57,7 @@
 
     - name: Create argocd namespace
       command: kubectl create namespace {{ argocd_namespace }}
-      when: argocd_ns.rc != 0
+      when: argocd_ns.failed | default(true)
 
     - name: Check if ArgoCD is already installed
       command: kubectl get deployment argocd-server -n {{ argocd_namespace }}
@@ -66,7 +69,7 @@
       command: >
         kubectl apply -n {{ argocd_namespace }} -f
         https://raw.githubusercontent.com/argoproj/argo-cd/{{ argocd_version }}/manifests/install.yaml
-      when: argocd_installed.rc != 0
+      when: argocd_installed.failed | default(true)
 
     - name: Wait for ArgoCD server to be ready
       command: >
@@ -94,14 +97,14 @@
       shell: >
         kubectl port-forward svc/argocd-server
         -n {{ argocd_namespace }} 8443:443 &>/tmp/argocd-pf.log &
-      when: pf_check.rc != 0
+      when: pf_check.failed | default(true)
 
     - name: Wait for port-forward to be ready
       wait_for:
         host: localhost
         port: 8443
         timeout: 30
-      when: pf_check.rc != 0
+      when: pf_check.failed | default(true)
 
     # ── Step 6: Log in to ArgoCD CLI ──────────────────────────────────────
     - name: Log in to ArgoCD
@@ -142,17 +145,17 @@
         --auto-prune
         --self-heal
         --grpc-web
-      when: argocd_app.rc != 0
+      when: argocd_app.failed | default(true)
 
     # ── Step 9: Apply Kubernetes manifests ────────────────────────────────
     - name: Apply ConfigMap
-      command: kubectl apply -f {{ playbook_dir }}/../k8s/configmap.yaml
+      command: kubectl apply -f {{ playbook_dir }}/../../k8s/configmap.yaml
 
     - name: Apply NetworkPolicy
-      command: kubectl apply -f {{ playbook_dir }}/../k8s/network-policy.yaml
+      command: kubectl apply -f {{ playbook_dir }}/../../k8s/network-policy.yaml
 
     - name: Apply HPA
-      command: kubectl apply -f {{ playbook_dir }}/../k8s/hpa.yaml
+      command: kubectl apply -f {{ playbook_dir }}/../../k8s/hpa.yaml
 
     # ── Step 10: Trigger first ArgoCD sync ────────────────────────────────
     - name: Trigger initial ArgoCD sync

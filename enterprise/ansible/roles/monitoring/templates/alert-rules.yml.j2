@@ -1,0 +1,48 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: enterprise-alerts
+  namespace: {{ monitoring_namespace }}
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: enterprise.node
+      rules:
+        - alert: NodeMemoryPressure
+          expr: node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 0.10
+          for: 5m
+          labels:
+            severity: warning
+            environment: {{ environment }}
+          annotations:
+            summary: "Node {{ '{{' }} $labels.instance {{ '}}' }} memory < 10%"
+
+        - alert: NodeDiskPressure
+          expr: (node_filesystem_avail_bytes / node_filesystem_size_bytes) < 0.15
+          for: 10m
+          labels:
+            severity: warning
+            environment: {{ environment }}
+          annotations:
+            summary: "Disk on {{ '{{' }} $labels.instance {{ '}}' }} below 15%"
+
+    - name: enterprise.pods
+      rules:
+        - alert: PodCrashLooping
+          expr: rate(kube_pod_container_status_restarts_total[15m]) * 60 * 5 > 5
+          for: 5m
+          labels:
+            severity: critical
+            environment: {{ environment }}
+          annotations:
+            summary: "Pod {{ '{{' }} $labels.namespace {{ '}}' }}/{{ '{{' }} $labels.pod {{ '}}' }} is crash-looping"
+
+        - alert: DeploymentReplicasMismatch
+          expr: kube_deployment_spec_replicas != kube_deployment_status_available_replicas
+          for: 10m
+          labels:
+            severity: warning
+            environment: {{ environment }}
+          annotations:
+            summary: "Deployment {{ '{{' }} $labels.namespace {{ '}}' }}/{{ '{{' }} $labels.deployment {{ '}}' }} replica count mismatch"

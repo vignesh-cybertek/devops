@@ -1,0 +1,65 @@
+---
+- name: Install Velero CLI check
+  command: velero version --client-only
+  register: velero_check
+  changed_when: false
+  failed_when: velero_check.rc != 0
+
+- name: Check if Velero is installed in cluster
+  kubernetes.core.k8s_info:
+    kind: Deployment
+    name: velero
+    namespace: "{{ dr_velero_namespace }}"
+  register: velero_deploy
+
+- name: Install Velero via Helm
+  kubernetes.core.helm:
+    name: velero
+    chart_ref: velero
+    chart_repo_url: https://vmware-tanzu.github.io/helm-charts
+    release_namespace: "{{ dr_velero_namespace }}"
+    create_namespace: true
+    values:
+      provider: gcp
+      bucket: "{{ dr_backup_bucket }}"
+      secretContents:
+        cloud: ""   # Uses Workload Identity — no key file needed
+      configuration:
+        backupStorageLocation:
+          name: default
+          provider: gcp
+          bucket: "{{ dr_backup_bucket }}"
+        volumeSnapshotLocation:
+          name: default
+          provider: gcp
+          config:
+            project: "{{ project_id }}"
+      serviceAccount:
+        server:
+          annotations:
+            iam.gke.io/gcp-service-account: "velero-sa@{{ project_id }}.iam.gserviceaccount.com"
+      schedules:
+        daily-backup:
+          schedule: "0 2 * * *"
+          template:
+            includedNamespaces: "{{ dr_namespace_list }}"
+            ttl: 720h    # 30 days
+  when: velero_deploy.resources | length == 0
+
+- name: Trigger on-demand backup
+  command: >
+    velero backup create {{ environment }}-manual-{{ ansible_date_time.epoch }}
+    --include-namespaces {{ dr_namespace_list | join(',') }}
+    --wait
+  register: backup_result
+  when: dr_trigger_backup | default(false)
+  changed_when: true
+
+- name: List recent backups
+  command: velero backup get
+  register: backup_list
+  changed_when: false
+
+- name: Show backup status
+  debug:
+    msg: "{{ backup_list.stdout_lines }}"

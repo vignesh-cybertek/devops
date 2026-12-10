@@ -1,0 +1,10 @@
+---
+# group_vars/staging/main.yml
+
+argocd_app_name: enterprise-staging
+argocd_target_revision: main
+argocd_sync_policy: automated
+
+ingress_replica_count: 2
+network_policy_strict: true
+pdb_enabled: true

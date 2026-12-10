@@ -1,0 +1,12 @@
+---
+# group_vars/prod/main.yml
+
+argocd_app_name: enterprise-prod
+argocd_target_revision: main
+# Manual sync in prod — no auto-deploy without approval
+argocd_sync_policy: none
+
+ingress_replica_count: 3
+network_policy_strict: true
+pdb_enabled: true
+prometheus_retention: 90d

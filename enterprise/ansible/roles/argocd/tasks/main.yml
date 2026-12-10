@@ -1,0 +1,98 @@
+---
+- name: Install ArgoCD
+  kubernetes.core.k8s:
+    state: present
+    src: "https://raw.githubusercontent.com/argoproj/argo-cd/{{ argocd_version }}/manifests/install.yaml"
+    namespace: "{{ argocd_namespace }}"
+
+- name: Wait for ArgoCD server deployment
+  kubernetes.core.k8s_info:
+    kind: Deployment
+    name: argocd-server
+    namespace: "{{ argocd_namespace }}"
+    wait: true
+    wait_condition:
+      type: Available
+      status: "True"
+    wait_timeout: 180
+
+- name: Retrieve ArgoCD initial admin password
+  kubernetes.core.k8s_info:
+    kind: Secret
+    name: argocd-initial-admin-secret
+    namespace: "{{ argocd_namespace }}"
+  register: argocd_secret
+  no_log: true
+
+- name: Decode admin password
+  set_fact:
+    argocd_admin_password: "{{ argocd_secret.resources[0].data.password | b64decode }}"
+  no_log: true
+
+- name: Check if ArgoCD port-forward is running
+  command: pgrep -f "kubectl port-forward svc/argocd-server"
+  register: pf_check
+  ignore_errors: true
+  changed_when: false
+
+- name: Start ArgoCD port-forward
+  shell: >
+    kubectl port-forward svc/argocd-server
+    -n {{ argocd_namespace }} 8443:443 &>/tmp/argocd-pf.log &
+  when: pf_check.rc != 0
+
+- name: Wait for port-forward
+  wait_for:
+    host: localhost
+    port: 8443
+    timeout: 30
+  when: pf_check.rc != 0
+
+- name: Log in to ArgoCD CLI
+  command: >
+    argocd login {{ argocd_server }}
+    --username admin
+    --password {{ argocd_admin_password }}
+    --insecure --grpc-web
+  changed_when: false
+  no_log: true
+
+- name: Check if GitOps repo is registered
+  command: argocd repo list --grpc-web
+  register: argocd_repos
+  changed_when: false
+
+- name: Register GitOps repo
+  command: >
+    argocd repo add {{ argocd_repo }}
+    --grpc-web
+  when: argocd_repo not in argocd_repos.stdout
+
+- name: Check if ArgoCD application exists
+  command: argocd app get {{ argocd_app_name }} --grpc-web
+  register: argocd_app_check
+  ignore_errors: true
+  changed_when: false
+
+- name: Create ArgoCD application
+  command: >
+    argocd app create {{ argocd_app_name }}
+    --repo {{ argocd_repo }}
+    --path k8s/{{ environment }}
+    --dest-server https://kubernetes.default.svc
+    --dest-namespace default
+    --revision {{ argocd_target_revision }}
+    {% if argocd_sync_policy == 'automated' %}
+    --sync-policy automated --auto-prune --self-heal
+    {% endif %}
+    --grpc-web
+  when: argocd_app_check.rc != 0
+
+- name: Trigger initial sync
+  command: argocd app sync {{ argocd_app_name }} --grpc-web
+  when: argocd_app_check.rc != 0
+  changed_when: true
+
+- name: Wait for application to become healthy
+  command: argocd app wait {{ argocd_app_name }} --health --timeout 300 --grpc-web
+  changed_when: false
