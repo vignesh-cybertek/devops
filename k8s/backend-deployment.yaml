@@ -27,7 +27,7 @@ spec:
               done
       containers:
         - name: backend
-          image: us-central1-docker.pkg.dev/project-2ebacf4c-df2d-4e62-b11/sample-poc/backend:84a00aa
+          image: us-central1-docker.pkg.dev/project-2ebacf4c-df2d-4e62-b11/sample-poc/backend:4ce6239
           imagePullPolicy: Always
           ports:
             - containerPort: 8000
